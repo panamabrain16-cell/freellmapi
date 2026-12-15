@@ -12,6 +12,7 @@ import { OpenAICompatProvider, isAnonymousCredential } from '../providers/openai
 import { getSyncState } from '../services/catalog-sync.js';
 import { encrypt, decrypt, maskKey } from '../lib/crypto.js';
 import { parseKeysFromFile, stripJsoncComments, stripTrailingCommas } from '../lib/key-parser.js';
+import { encryptKeyFile, decryptKeyFile, isEncryptedKeyFile, EncryptedKeyFileError, WrongKeyFilePasswordError } from '../lib/key-portability.js';
 import { assessProviderUrl } from '../lib/url-guard.js';
 import { budgetInputSchema } from '../lib/budget-input.js';
 import {
@@ -229,8 +230,8 @@ function handleUploadError(err: any, res: Response, next: NextFunction): boolean
   return true;
 }
 
-function parseUpload(file: Express.Multer.File) {
-  const content = file.buffer.toString('utf8');
+function parseUpload(file: Express.Multer.File, contentOverride?: string) {
+  const content = contentOverride ?? file.buffer.toString('utf8');
   if (!content.trim()) {
     throw Object.assign(new Error('File contains no data'), { status: 400 });
   }
@@ -244,6 +245,37 @@ function parseUpload(file: Express.Multer.File) {
   }
 
   return parseKeysFromFile(content, file.originalname);
+}
+
+/** Plaintext to parse out of an uploaded file. An encrypted container
+ *  (#2431) is recognized by content — no extension ceremony — and opened with
+ *  the file password the import UI supplies in the x-file-password header.
+ *  The decrypted text is the same JSON the plain export writes, so it flows
+ *  into the ordinary parser below; the container is pure transport wrapping. */
+function resolveUploadContent(file: Express.Multer.File, req: Request): string {
+  const content = file.buffer.toString('utf8');
+  if (!isEncryptedKeyFile(content)) return content;
+  const password = req.header('x-file-password');
+  if (!password) {
+    throw Object.assign(
+      new Error('This file is password-protected. Enter the export password to import it.'),
+      { status: 400, code: 'key_file_password_required' },
+    );
+  }
+  try {
+    return decryptKeyFile(content, password);
+  } catch (err) {
+    if (err instanceof WrongKeyFilePasswordError) {
+      throw Object.assign(
+        new Error('Incorrect password for this encrypted key file'),
+        { status: 403, code: 'wrong_key_file_password' },
+      );
+    }
+    if (err instanceof EncryptedKeyFileError) {
+      throw Object.assign(new Error(err.message), { status: 400 });
+    }
+    throw err;
+  }
 }
 
 /** Name/value halves of a parsed key. A format that carries a label (CSV,
@@ -803,6 +835,44 @@ keysRouter.get('/export', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="freellmapi-keys.csv"');
     res.send(content);
+    return;
+  }
+
+  if (format === 'encrypted') {
+    // Portable encrypted container (#2431): the JSON payload encrypted under a
+    // password the user picks, so it decrypts on ANY install — unlike the
+    // database's ENCRYPTION_KEY, which exists only on the machine that wrote
+    // the file and is what makes dump restores fail cross-machine. The file
+    // password rides its own header so it never conflates with the dashboard
+    // re-auth password above.
+    const filePassword = req.header('x-export-password');
+    if (!filePassword) {
+      res.status(400).json({
+        error: {
+          type: 'key_file_password_required',
+          message: 'An export password is required for encrypted exports (x-export-password header)',
+        },
+      });
+      return;
+    }
+    const jsonExport = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      source: 'freellmapi',
+      keys: decryptedKeys,
+    };
+    try {
+      const container = encryptKeyFile(JSON.stringify(jsonExport), filePassword);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="freellmapi-keys-encrypted.json"');
+      res.json(container);
+    } catch (err) {
+      if (err instanceof EncryptedKeyFileError) {
+        res.status(400).json({ error: { message: err.message } });
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
